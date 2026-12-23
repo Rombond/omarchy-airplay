@@ -24,12 +24,13 @@ def main():
   for key,_ in sel.select(.2):
    data=os.read(key.fileobj.fileno(),4096)
    if data:
-    if key.data=="out":out.extend(data)
+    if not timeout:
+     # Long-running mirror: forward live so the widget sees PIN prompts.
+     os.write(1 if key.data=="out" else 2,data)
+    elif key.data=="out":out.extend(data)
     else:err.extend(data)
   if timeout:
    if len(out)>MAX or len(err)>MAX:stop(p);sys.stderr.write("Process output exceeded limit\n");raise SystemExit(125)
-  else:
-   del out[:-MAX];del err[:-MAX]
  while sel.get_map():
   for key,_ in sel.select(0):
    data=os.read(key.fileobj.fileno(),4096)

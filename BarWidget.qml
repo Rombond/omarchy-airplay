@@ -27,8 +27,6 @@ BarWidget {
   property bool firewallManaged: false
   property string forgettingAddress: ""
   property bool deliberateStop: false
-  property string queuedPairCode: ""
-  property string pendingStartPairCode: ""
   property bool pairingAttemptInFlight: false
 
   readonly property bool mirroring: mirrorProcess.running
@@ -198,7 +196,7 @@ BarWidget {
     root.injectPanel()
   }
 
-  function streamCommand(pairCode) {
+  function streamCommand() {
     var executable = String(root.setting("doubletakePath", "doubletake"))
     var portRange = String(root.setting("portRange", "60000-60010"))
     var codec = String(root.setting("videoCodec", "h264"))
@@ -215,15 +213,17 @@ BarWidget {
     command.push("-target", root.selectedAddress)
     command.push("-port-range", portRange, "-video-codec", codec, "-hwaccel", encoder, "-fps", String(fps), "-target-latency-ms", String(latency))
     if (!root.boolSetting("audio", false)) command.push("-no-audio")
-    if (pairCode !== "") command.push("-pair", "-pin", pairCode)
     return [root.runnerPath, "--timeout", "0", "--"].concat(command)
   }
 
-  function launchStream(pairCode) {
+  function launchStream() {
     root.streamError = ""
     root.deliberateStop = false
-    var command = root.streamCommand(pairCode || "")
+    var command = root.streamCommand()
     if (command === null) { root.streamError = "Invalid DoubleTake settings"; root.injectPanel(); return "invalid-settings" }
+    root.pairingPromptActive = false
+    mirrorProcess.outTail = ""
+    mirrorProcess.errTail = ""
     mirrorProcess.command = command
     mirrorProcess.running = true
     root.notify(root.t("mirroringTitle"), root.t("connecting", { name: root.selectedName }))
@@ -231,21 +231,19 @@ BarWidget {
     return "starting"
   }
 
-  function start(pairCode) {
+  function start() {
     if (root.mirroring) return "already-running"
     if (clearRestoreProcess.running) return "preparing-capture"
     if (root.selectedAddress === "") {
       root.open()
       return "no-receiver"
     }
-    if ((pairCode || "") === "") root.pairingPromptActive = true
-    root.pendingStartPairCode = pairCode || ""
     if (root.boolSetting("alwaysPromptForCapture", true) && root.selectedDeviceId !== "") {
       clearRestoreProcess.command = [root.ctlPath, "clear-restore", root.selectedDeviceId]
       clearRestoreProcess.running = true
       return "preparing-capture"
     }
-    return root.launchStream(root.pendingStartPairCode)
+    return root.launchStream()
   }
 
   function stop(silent) {
@@ -260,21 +258,39 @@ BarWidget {
   function pair(code) {
     var clean = String(code).replace(/\s/g, "")
     if (!/^\d{4}$/.test(clean)) return "invalid-code"
-    root.setReceiverPairing(root.selectedAddress, true)
+    // The PIN belongs to the process that made the receiver show it; a new
+    // process would display a new PIN. Answer the pending prompt instead.
+    if (!root.mirroring || !root.pairingPromptActive) return "no-pin-requested"
     root.pairingPromptActive = false
     root.pairingAttemptInFlight = true
-    pairingCompleteTimer.restart()
-    if (root.mirroring) {
-      root.queuedPairCode = clean
-      root.stop(true)
-      return "restarting-for-pairing"
+    mirrorProcess.write(clean + "\n")
+    root.injectPanel()
+    return "pairing"
+  }
+
+  function handleMirrorOutput(data) {
+    mirrorProcess.outTail = (mirrorProcess.outTail + data).slice(-4096)
+    // Prompts have no trailing newline.
+    if (/Enter the [^\n]*: $/.test(mirrorProcess.outTail)) {
+      mirrorProcess.outTail = ""
+      root.pairingPromptActive = true
+      root.injectPanel()
+      if (!root.opened) root.open()
     }
-    return root.start(clean)
+  }
+
+  function handleMirrorError(data) {
+    mirrorProcess.errTail = (mirrorProcess.errTail + data).slice(-4096)
+    if (root.pairingAttemptInFlight && mirrorProcess.errTail.indexOf("pairing complete") >= 0) {
+      root.pairingAttemptInFlight = false
+      root.setReceiverPairing(root.selectedAddress, true)
+      root.discover()
+    }
   }
 
   function toggleStream() {
     if (root.mirroring) return root.stop()
-    return root.start("")
+    return root.start()
   }
 
   Component.onCompleted: {
@@ -401,16 +417,6 @@ BarWidget {
 
   Process { id: firewallClearProcess }
 
-  Timer {
-    id: pairingCompleteTimer
-    interval: 8000
-    repeat: false
-    onTriggered: {
-      root.pairingAttemptInFlight = false
-      root.discover()
-    }
-  }
-
   Process {
     id: saveProcess
     stderr: StdioCollector { waitForEnd: true }
@@ -423,7 +429,7 @@ BarWidget {
     property string errText: ""
     stderr: StdioCollector { waitForEnd: true; onStreamFinished: clearRestoreProcess.errText = text }
     onExited: function(code) {
-      if (code === 0) root.launchStream(root.pendingStartPairCode)
+      if (code === 0) root.launchStream()
       else {
         root.streamError = String(clearRestoreProcess.errText).trim() || root.t("capturePreparationFailed")
         root.injectPanel()
@@ -483,26 +489,22 @@ BarWidget {
 
   Process {
     id: mirrorProcess
-    property string errText: ""
-    stderr: StdioCollector { waitForEnd: true; onStreamFinished: mirrorProcess.errText = text }
+    property string outTail: ""
+    property string errTail: ""
+    stdinEnabled: true
+    stdout: SplitParser { splitMarker: ""; onRead: function(data) { root.handleMirrorOutput(data) } }
+    stderr: SplitParser { splitMarker: ""; onRead: function(data) { root.handleMirrorError(data) } }
     onExited: function(code) {
       var wasDeliberate = root.deliberateStop
       root.deliberateStop = false
-      if (root.queuedPairCode !== "") {
-        var codeToUse = root.queuedPairCode
-        root.queuedPairCode = ""
-        Qt.callLater(function() { root.start(codeToUse) })
-      } else if (!wasDeliberate && code !== 0) {
-        if (root.pairingAttemptInFlight) {
-          root.pairingAttemptInFlight = false
-          pairingCompleteTimer.stop()
-          root.setReceiverPairing(root.selectedAddress, false)
-          root.pairingPromptActive = true
-        }
-        root.streamError = root.t("connectionFailed", { code: code })
+      root.pairingPromptActive = false
+      if (!wasDeliberate && code !== 0) {
+        if (root.pairingAttemptInFlight) root.setReceiverPairing(root.selectedAddress, false)
+        var detail = mirrorProcess.errTail.trim().split("\n").pop()
+        root.streamError = root.t("connectionFailed", { code: code }) + (detail ? "\n" + detail : "")
         root.notify(root.t("connectionFailedTitle"), root.streamError)
       }
-      mirrorProcess.errText = ""
+      root.pairingAttemptInFlight = false
       root.injectPanel()
     }
   }
@@ -531,7 +533,7 @@ BarWidget {
       return "selected " + name + " (" + address + ")"
     }
     function unselect(): void { root.clearSelection() }
-    function start(): string { return root.start("") }
+    function start(): string { return root.start() }
     function stop(): string { return root.stop() }
     function toggle(): string { return root.toggleStream() }
     function pair(code: string): string { return root.pair(code) }

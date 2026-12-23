@@ -252,7 +252,7 @@ Panel {
           }
 
           PanelSectionHeader {
-            visible: root.selectedAddress !== "" && root.receiverAvailable && root.pairingRequired && root.pairingPromptActive
+            visible: root.pairingPromptActive
             text: root.t("pairNewReceiver")
             foreground: root.foreground
             fontFamily: root.fontFamily
@@ -308,7 +308,7 @@ Panel {
           }
 
           Text {
-            visible: root.selectedAddress !== "" && root.receiverAvailable && root.pairingRequired && root.pairingPromptActive
+            visible: root.pairingPromptActive
             width: parent.width
             text: root.t("pinHelp")
             color: root.dim
@@ -318,12 +318,13 @@ Panel {
           }
 
           Row {
-            visible: root.selectedAddress !== "" && root.receiverAvailable && root.pairingRequired && root.pairingPromptActive
+            visible: root.pairingPromptActive
             width: parent.width
             spacing: Style.spacing.sm
 
             TextField {
               id: pairingCode
+              onVisibleChanged: if (visible) Qt.callLater(function() { pairingCode.forceActiveFocus() })
               width: Style.space(120)
               placeholderText: root.t("pin")
               maximumLength: 4
